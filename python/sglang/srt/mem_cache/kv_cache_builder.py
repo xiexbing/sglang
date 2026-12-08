@@ -414,7 +414,7 @@ def validate_decode_radix_cache(
 
 
 def _peek_lpm_tree_core_backend() -> Optional[str]:
-    """The Python tree core where peek-lpm's mirror can walk, else None.
+    """The Python tree core where peek-lpm's / peek's mirror can walk, else None.
 
     The mirror needs the Python core's change hooks; an explicit backend wins.
     A cache linker that probes the store per match (layer_wise load mode, not
@@ -422,7 +422,7 @@ def _peek_lpm_tree_core_backend() -> Optional[str]:
     default core: it would pay for the Python core and never walk.
     """
     if (
-        get_schedule().schedule_policy != "peek-lpm"
+        get_schedule().schedule_policy not in ("peek-lpm", "peek")
         or envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.is_set()
     ):
         return None

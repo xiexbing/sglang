@@ -1,9 +1,10 @@
-"""Unit tests for --schedule-policy peek-lpm and its pending radix tree.
+"""Unit tests for --schedule-policy peek-lpm and peek, and the pending radix tree.
 
 CPU-only, no model. Tests that need the optional ``peek`` package
 (``pip install "sglang[peek]"``) are skipped without it.
 """
 
+import math
 import random
 import unittest
 from array import array
@@ -13,6 +14,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.managers import pending_tree as pending_tree_mod
+from sglang.srt.managers import schedule_policy as spm
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_policy import CacheAwarePolicy, SchedulePolicy
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
@@ -22,8 +24,8 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
-register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cuda_ci(est_time=40, stage="base-b", runner_config="1-gpu-small")
 
 _HAS_PEEK = pending_tree_mod._PendingTree is not None
 
@@ -40,6 +42,14 @@ try:
 except Exception:  # pragma: no cover - CPU-only or missing optional deps
     UnifiedRadixCacheFixtures = UnifiedRadixCacheStorageFixtures = object
     _HAS_KIT = False
+
+# peek's cluster order needs peek-kv>=0.4.0 (clpm_order's aged_lead).
+_clpm = (
+    getattr(pending_tree_mod._PendingTree, "clpm_order", None) if _HAS_PEEK else None
+)
+_HAS_PEEK_CLUSTER = _clpm is not None and "aged_lead" in (
+    getattr(_clpm, "__text_signature__", "") or ""
+)
 
 
 # Below MM_PAD_SHIFT_VALUE (1,000,000): a larger token reads as a multimodal pad,
@@ -65,14 +75,23 @@ def _make_req(rid, ids):
     return Req(rid, "", array("q", ids), SamplingParams())
 
 
-def _policy(name, tree_cache):
+def _policy(name, tree_cache, **kw):
     return SchedulePolicy(
         policy=name,
         tree_cache=tree_cache,
         enable_hierarchical_cache=False,
         enable_priority_scheduling=False,
         schedule_low_priority_values_first=False,
+        **kw,
     )
+
+
+def _req(rid, ids, entered=None, processed=0):
+    r = _make_req(rid, ids)
+    if entered is not None:
+        r.time_stats.set_wait_queue_entry_time(entered)
+    r.arrival_processed_tokens = processed
+    return r
 
 
 def _cache_with(*prefixes):
@@ -886,6 +905,430 @@ class TestPeekLpmWithHiCache(UnifiedRadixCacheFixtures, CustomTestCase):
         self.assertTrue(saw_host, "write-back host tier never exercised")
         self.assertEqual(len(walks), 60, "a pass fell back to lpm")
 
+    def test_peek_ranks_host_resident_prefix(self):
+        # The full `peek` policy (cluster order) on a HiCache cache: the walk
+        # engages and feeds it device+host hits, so a prefix demoted to host is
+        # still seen as cached -- num_matched matches what lpm's match returns.
+        if not _HAS_PEEK_CLUSTER:
+            self.skipTest("peek requires peek-kv>=0.4.0")
+        g = self._make_seq(5000, 40)
+        self._ins(g)
+        self._ins(g + self._make_seq(9000, 4))
+        self._simulate_backup_tree(self.cache)
+        self.cache.evict(EvictParams(num_tokens=20))  # demote the prefix to host
+        sp = SchedulePolicy(
+            policy="peek",
+            tree_cache=self.cache,
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        self.assertIsNotNone(sp.pending_tree)
+        self.assertTrue(sp.pending_tree.walkable())
+        warm = [_make_req(f"w{i}", g + [7000 + i]) for i in range(3)]
+        q = warm + [_make_req("cold", [1, 2, 3])]
+        order = [r.rid for r in sp.calc_priority(list(q))]
+        self.assertEqual(sorted(order), sorted(r.rid for r in q))  # a permutation
+        # The shared prefix is host-resident, and peek credited device+host.
+        ref = _make_req("ref", g + [1])
+        match_kv_cache(ref, self.cache)
+        self.assertGreater(ref.host_hit_length, 0, "prefix should be host-resident")
+        for w in warm:
+            self.assertEqual(
+                w.num_matched_prefix_tokens, ref.num_matched_prefix_tokens, w.rid
+            )
+
+    def test_peek_with_probing_linker_runs_as_lpm(self):
+        # peek's walk is L1 + L2 too: a cache linker that probes per match
+        # makes the pass lpm's, so an L3-only prefix shared by two requests is
+        # admitted once and the second is deferred (the linker loads into
+        # request-private slots, so admitting both would load it twice).
+        if not _HAS_PEEK_CLUSTER:
+            self.skipTest("peek requires peek-kv>=0.4.0")
+        from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+
+        cache, _, _ = build_fixture(self.cfg, tree_core_backend="python")
+
+        def match(key, req, result):
+            ext = 50 if req.rid.startswith("l3") else 0
+            return result._replace(host_hit_length=ext)
+
+        peek_sp = _policy("peek", cache)
+        cache.linker = SimpleNamespace(load_mode="layerwise", match=match)
+        self.addCleanup(setattr, cache, "linker", None)
+        self.assertFalse(peek_sp.pending_tree.walkable())
+        cold = [self._make_seq(3000 + 100 * i, 60) for i in range(3)]
+        l3 = [self._make_seq(8000, 60) + [i] for i in range(2)]
+        names = ["c0", "c1", "c2", "l30", "l31"]
+        order = [
+            r.rid
+            for r in peek_sp.calc_priority(
+                [_make_req(n, t) for n, t in zip(names, cold + l3)]
+            )
+        ]
+        self.assertEqual(order, ["l30", "c0", "c1", "c2", "l31"])
+
+
+class TestPeekRegistration(CustomTestCase):
+    def test_registered_as_cache_aware(self):
+        self.assertEqual(CacheAwarePolicy("peek"), CacheAwarePolicy.PEEK)
+
+    def test_missing_peek_raises_clear_error(self):
+        with patch.object(pending_tree_mod, "_PendingTree", None):
+            with self.assertRaises(ImportError) as ctx:
+                _policy("peek", RadixCache.create_simulated())
+        self.assertIn("sglang[peek]", str(ctx.exception))
+
+    @unittest.skipUnless(_HAS_PEEK, "peek extra not installed")
+    def test_old_peek_kv_fails_at_startup(self):
+        """peek-kv before 0.4.0 lacks aged_lead: peek must refuse to
+        start, not crash the scheduler on its first ranked pass."""
+
+        class _OldTree:
+            def clpm_order(self, rids, main_hits):  # pre-0.4.0 signature stand-in
+                pass
+
+        _OldTree.clpm_order.__text_signature__ = (
+            "($self, rids, main_hits, min_cluster_depth=0)"
+        )
+        with patch.object(pending_tree_mod, "_PendingTree", _OldTree):
+            with self.assertRaises(ImportError) as ctx:
+                _policy("peek", RadixCache.create_simulated())
+            self.assertIn("peek-kv>=0.4.0", str(ctx.exception))
+            # peek-lpm does not call clpm_order and keeps working.
+            pending_tree_mod.PendingQueueTree()
+
+    @unittest.skipUnless(_HAS_PEEK_CLUSTER, "peek requires peek-kv>=0.4.0")
+    def test_out_of_scope_cache_runs_as_lpm(self):
+        tree_cache = RadixCache.create_simulated()
+        tree_cache.insert(InsertParams(key=RadixKey(token_ids=array("q", [1, 2, 3]))))
+        sp = _policy("peek", tree_cache)
+        self.assertIsNone(sp.pending_tree)
+        self.assertEqual(sp.policy, CacheAwarePolicy.LPM)
+        q = [_req("a", [1, 2, 3, 4]), _req("b", [9, 9])]
+        self.assertEqual([r.rid for r in sp.calc_priority(q)], ["a", "b"])
+
+
+@unittest.skipUnless(_HAS_PEEK_CLUSTER, "peek requires peek-kv>=0.4.0")
+@unittest.skipUnless(torch.cuda.is_available(), "cache fixtures require CUDA")
+class TestPeekOrder(CustomTestCase):
+    """On the Python tree core, where the walk ranks the queue."""
+
+    def setUp(self):
+        from sglang.test.kits.unified_radix_cache.config import CacheConfig
+        from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+        from sglang.test.kits.unified_radix_cache.mixins import (
+            UnifiedRadixCacheFixtures,
+        )
+
+        self.kit = UnifiedRadixCacheFixtures()
+        self.kit.cfg = CacheConfig(page_size=1, kv_size=4096, max_context_len=1024)
+        self.cache, self.allocator, self.pool = build_fixture(
+            self.kit.cfg, tree_core_backend="python"
+        )
+
+    def _insert(self, tokens):
+        self.kit._insert(self.cache, self.allocator, self.pool, tokens)
+
+    def _peek(self, name="peek", native=True, **kw):
+        # One mirror per cache tree: detach the previous policy's first.
+        self.cache.tree_core.structure_observer = None
+        sp = _policy(name, self.cache, **kw)
+        self.assertIsNotNone(sp.pending_tree, "walk is not in scope")
+        if name == "peek" and native:
+            # lpm's in-batch check can give the same pioneers and siblings, so
+            # an order test must show that peek's cluster order ranked it.
+            results = []
+            real = sp.pending_tree.cluster_order
+
+            def cluster_order(*args, **kwargs):
+                out = real(*args, **kwargs)
+                results.append(out is not None)
+                return out
+
+            sp.pending_tree.cluster_order = cluster_order
+            self.addCleanup(
+                lambda: self.assertTrue(
+                    results and all(results), f"cluster order ran: {results}"
+                )
+            )
+        return sp
+
+    @staticmethod
+    def _queue(t0=100.0):
+        """3 singletons (oldest), a 5-request cluster, a 3-request cluster."""
+        a, b = list(range(1000, 1100)), list(range(2000, 2050))
+        q = [
+            _req(f"s{i}", [9000 + 50 * i + j for j in range(40)], t0 + i)
+            for i in range(3)
+        ]
+        q += [_req(f"a{i}", a + [5000 + i], t0 + 10 + i) for i in range(5)]
+        q += [_req(f"b{i}", b + [6000 + i], t0 + 20 + i) for i in range(3)]
+        return q
+
+    def test_clusters_pioneers_first_siblings_last(self):
+        sp = self._peek()
+        sp.peek_fairness_share = 0.1  # the dynamic lane's floor
+        order = [r.rid for r in sp.calc_priority(self._queue())]
+        # Each cluster's first request (its pioneer) caches the shared prefix;
+        # the rest of the cluster (siblings) waits for it, behind all pioneers.
+        pioneers, siblings = order[:5], order[5:]
+        self.assertEqual(set(pioneers), {"s0", "s1", "s2", "a0", "b0"})
+        self.assertEqual(set(siblings), {"a1", "a2", "a3", "a4", "b1", "b2"})
+        # Larger shared work (depth x size) first: cluster a before cluster b.
+        self.assertLess(order.index("a0"), order.index("b0"))
+        # Group-major: each cluster's siblings are contiguous.
+        a_pos = sorted(order.index(f"a{i}") for i in range(1, 5))
+        self.assertEqual(a_pos, list(range(a_pos[0], a_pos[0] + 4)))
+
+    def test_fairness_lane_bounds_the_oldest_wait(self):
+        # The oldest request in the first section is placed within the first
+        # ceil(1 / share) slots, share >= 0.1 after any pass.
+        for share in (0.1, 0.3, 0.6):
+            sp = self._peek()
+            sp.peek_fairness_share = share
+            order = [r.rid for r in sp.calc_priority(self._queue())]
+            self.assertGreaterEqual(sp.peek_fairness_share, 0.1)
+            self.assertLess(
+                order.index("s0"), math.ceil(1 / sp.peek_fairness_share), share
+            )
+
+    def test_warm_requests_first_with_matching_hits(self):
+        warm = list(range(300, 360))
+        self._insert(warm)
+        q = self._queue() + [_req("w", warm + [7], 500.0)]
+        peek_sp = self._peek()
+        order = [r.rid for r in peek_sp.calc_priority(q)]
+        self.assertEqual(order[0], "w")
+        lpm_q = self._queue() + [_req("w", warm + [7], 500.0)]
+        _policy("lpm", self.cache).calc_priority(lpm_q)
+        self.assertEqual(
+            {r.rid: r.num_matched_prefix_tokens for r in q},
+            {r.rid: r.num_matched_prefix_tokens for r in lpm_q},
+        )
+
+    def test_unreusable_cached_request_is_not_deferred(self):
+        """A cached request that cannot reuse its hit (logprobs from token one)
+        stays warm, as lpm does not defer it, but ranks behind a warm request
+        that reuses its hit: lpm sorts by reuse."""
+        warm = list(range(300, 360))
+        self._insert(warm)
+        c = _req("c", warm[:32] + [8000 + j for j in range(40)], 400.0)
+        w = _req("w", warm + [7], 500.0)
+        w.return_logprob, w.logprob_start_len = True, 0
+        r = _req("r", warm[:40] + [9], 600.0)
+        sp = self._peek()
+        sp.peek_fairness_share = 0.1
+        order = [x.rid for x in sp.calc_priority(self._queue() + [c, w, r])]
+        self.assertEqual(order[0], "r")
+        self.assertLess(order.index("w"), order.index("s0"))  # warm section
+        self.assertEqual(w.num_matched_prefix_tokens, 0)
+
+    def test_shared_template_does_not_cluster(self):
+        """A short shared head (a chat template) forms no cluster, so the dynamic
+        lane's share does not collapse as if the queue were one cluster."""
+        shares = []
+        for tmpl_len in (0, 8):
+            tmpl = list(range(50000, 50000 + tmpl_len))
+            q = [
+                _req(f"x{i}", tmpl + [7000 + 50 * i + j for j in range(40)], 1.0 + i)
+                for i in range(20)
+            ]
+            sp = self._peek()
+            # A nonzero arrival: 0 reads as unset and is stamped with the real clock.
+            with patch.object(spm.time, "perf_counter", return_value=30.0):
+                for _ in range(30):
+                    sp.calc_priority(list(q))
+            shares.append(sp.peek_fairness_share)
+        self.assertAlmostEqual(shares[1], shares[0], places=3)
+
+    def test_fairness_share_adapts_within_bounds(self):
+        sp = self._peek()
+        # All singletons, oldest past the age budget: share rises toward 0.6.
+        lonely = [_req(f"x{i}", [7000 + 50 * i, i], 1.0 + i) for i in range(20)]
+        for _ in range(30):
+            sp.calc_priority(list(lonely))
+        self.assertAlmostEqual(sp.peek_fairness_share, 0.6, places=3)
+        # All clustered and just arrived: share falls to the 0.15 base.
+        sp.peek_fairness_share = 0.6
+        with patch.object(spm.time, "perf_counter", return_value=1e6):
+            shared = list(range(4000, 4080))
+            crowd = [_req(f"c{i}", shared + [i], 1e6) for i in range(20)]
+            for _ in range(60):
+                sp.calc_priority(list(crowd))
+        self.assertAlmostEqual(sp.peek_fairness_share, 0.15, places=3)
+
+    def test_rank_invariant_clock_ignores_wall_time(self):
+        # With TP or PP, ranks stamp different wall times; the order must
+        # depend only on processed prefill tokens.
+        orders = []
+        for skew in (0.0, 37.5):
+            sp = self._peek(peek_rank_invariant=True)
+            q = self._queue(t0=1000.0 + skew)
+            for i, r in enumerate(q):
+                r.arrival_processed_tokens = 10 * i
+            orders.append([r.rid for r in sp.calc_priority(q, processed_tokens=5000)])
+            self.assertLess(orders[-1].index("s0"), 10)
+        self.assertEqual(orders[0], orders[1])
+
+    def test_unwalkable_pass_is_lpm(self):
+        warm = list(range(300, 360))
+        self._insert(warm)
+
+        def queue():
+            q = self._queue() + [_req("w", warm + [7], 500.0)]
+            q[4].cache_salt = "tenant-a"
+            return q
+
+        peek_q, lpm_q = queue(), queue()
+        sp = self._peek(native=False)
+        peek_order = [r.rid for r in sp.calc_priority(peek_q)]
+        self.assertFalse(sp.pending_tree.walkable())
+        lpm_order = [r.rid for r in _policy("lpm", self.cache).calc_priority(lpm_q)]
+        self.assertEqual(peek_order, lpm_order)
+
+    def test_unusable_order_falls_back_to_lpm(self):
+        """If the native order is unusable (stale tokens or a malformed
+        permutation), the pass ranks exactly as lpm, dropping no request."""
+        for bad in (None, ([0, 0, 1], 0.3)):
+            sp = self._peek(native=False)
+            with patch.object(sp.pending_tree, "cluster_order", return_value=bad):
+                peek_order = [r.rid for r in sp.calc_priority(self._queue())]
+            lpm_sp = _policy("lpm", self.cache)
+            lpm_order = [r.rid for r in lpm_sp.calc_priority(self._queue())]
+            self.assertEqual(peek_order, lpm_order)
+
+    def test_fallback_above_lpm_cutoff_keeps_fcfs(self):
+        """When peek's order is unusable on a queue deeper than lpm's cutoff, the
+        pass is lpm's FCFS: it must not re-match every waiting request."""
+        shared = list(range(4000, 4080))
+        self._insert(shared)
+        n = spm.WAITING_QUEUE_PREFIX_MATCH_MAX + 10
+        q = [
+            _req(f"r{i}", (shared if i % 2 else [20000 + 3 * i]) + [i], 10.0 + i)
+            for i in range(n)
+        ]
+        sp = self._peek(native=False)
+        with patch.object(sp.pending_tree, "cluster_order", return_value=None):
+            order = [r.rid for r in sp.calc_priority(list(q))]
+        self.assertEqual(order, [r.rid for r in q])
+
+    def test_keeps_ranking_above_lpm_cutoff(self):
+        n = spm.WAITING_QUEUE_PREFIX_MATCH_MAX + 80
+        shared = list(range(4000, 4080))
+        q = [
+            (
+                _req(f"c{i}", shared + [i], 10.0 + i)
+                if i % 2
+                else _req(f"s{i}", [20000 + 3 * i, i], 10.0 + i)
+            )
+            for i in range(n)
+        ]
+        sp = self._peek()
+        sp.peek_fairness_share = 0.1
+        order = [r.rid for r in sp.calc_priority(list(q))]
+        self.assertNotEqual(order, [r.rid for r in q])  # not FCFS
+        self.assertEqual(order[0], "c1")  # the cluster's pioneer leads
+
+    def test_rank_invariant_clock_with_disagreeing_stamps(self):
+        # Two TP ranks whose wall-clock stamps disagree in order: the
+        # rank-invariant clock (processed tokens) gives both the same order.
+        orders = []
+        for stamps in ((100.0, 101.0, 102.0), (102.5, 101.0, 100.0)):
+            sp = self._peek(peek_rank_invariant=True)
+            sp.peek_fairness_share = 0.6
+            q = self._queue()
+            for i, r in enumerate(q):
+                r.arrival_processed_tokens = 10 * i
+                r.time_stats.wait_queue_entry_time = stamps[i] if i < 3 else 200.0 + i
+            with patch.object(spm.time, "perf_counter", return_value=103.0):
+                orders.append(
+                    [r.rid for r in sp.calc_priority(q, processed_tokens=5000)]
+                )
+        self.assertEqual(orders[0], orders[1])
+
+    def test_request_with_output_keeps_the_cluster_order(self):
+        # A retracted request returns with output_ids; the tree holds prompt +
+        # output, so the pass still ranks by the cluster order.
+        sp = self._peek()
+        q = self._queue()
+        q[0].output_ids = array("q", [1, 2, 3])
+        sp.calc_priority(q)
+        sp.calc_priority(q)
+
+    def test_fallback_above_cutoff_sets_match_counts(self):
+        warm = list(range(300, 360))
+        self._insert(warm)
+        sp = self._peek(native=False)
+        sp.pending_tree.cluster_order = lambda *a, **k: None
+        q = [_req("w", warm + [7], 500.0)] + [
+            _req(f"c{i}", [7000 + 40 * i + j for j in range(30)], 501.0 + i)
+            for i in range(spm.WAITING_QUEUE_PREFIX_MATCH_MAX)
+        ]
+        sp.calc_priority(q)
+        self.assertEqual(q[0].num_matched_prefix_tokens, 60)
+
+    def test_aged_cold_request_is_not_starved_by_warm_ones(self):
+        # A cold request past the age budget leads the fairness lane, whatever
+        # its section; before peek-kv 0.4.0's aged_first it stayed behind every
+        # newer warm request (lpm does too).
+        warm = list(range(300, 360))
+        self._insert(warm)
+        q = [_req("cold", [9000 + j for j in range(40)], 100.0)]
+        q += [_req(f"w{i}", warm + [7000 + i], 1190.0 + i * 0.01) for i in range(30)]
+        sp = self._peek()
+        with patch.object(spm.time, "perf_counter", return_value=1200.0):
+            order = [r.rid for r in sp.calc_priority(q)]
+        self.assertLess(order.index("cold"), 10, order)
+
+    def test_fairness_credit_admits_aged_request_one_per_pass(self):
+        # One admission per pass (position 0) and a cached cluster gaining a
+        # member each pass: the lane alone keeps position 0 for the cluster at
+        # shares up to 0.5; the credit gives the old cold request position 0
+        # within a few passes, and its admission pays for it.
+        warm = list(range(300, 360))
+        self._insert(warm)
+        q = [_req("cold", [9000 + j for j in range(40)], 100.0)]
+        q += [_req(f"w{i}", warm + [7000 + i], 1190.0 + i * 0.01) for i in range(20)]
+        sp = self._peek()
+        admitted = []
+        with patch.object(spm.time, "perf_counter", return_value=1200.0):
+            for step in range(10):
+                q = sp.calc_priority(q)
+                admitted.append(q.pop(0).rid)
+                if admitted[-1] == "cold":
+                    break
+                q.append(_req(f"n{step}", warm + [8000 + step], 1199.0))
+            self.assertEqual(admitted[-1], "cold", admitted)
+            self.assertLessEqual(len(admitted), 5, admitted)
+            sp.calc_priority(q)
+        self.assertLess(sp.peek_fairness_credit, 1.0)
+
+    def test_random_queues_are_permutations_and_deterministic(self):
+        rng = random.Random(3)
+        heads = [
+            list(range(100 * k, 100 * k + rng.randrange(33, 90))) for k in (1, 2, 3)
+        ]
+        self._insert(heads[0][:40])
+        for step in range(20):
+            ids = [
+                rng.choice(heads + [[rng.randrange(30000, 40000)]])
+                + [rng.randrange(1, 30000)]
+                for _ in range(rng.randrange(1, 60))
+            ]
+            times = [rng.uniform(0, 10) for _ in ids]
+            orders = []
+            for _ in range(2):
+                sp = self._peek()
+                q = [
+                    _req(f"s{step}r{i}", t, at)
+                    for i, (t, at) in enumerate(zip(ids, times))
+                ]
+                with patch.object(spm.time, "perf_counter", return_value=20.0):
+                    orders.append([r.rid for r in sp.calc_priority(q)])
+                self.assertEqual(sorted(orders[-1]), sorted(r.rid for r in q))
+            self.assertEqual(orders[0], orders[1])
+
 
 @unittest.skipUnless(_HAS_KIT, "cache fixture kit not importable")
 @unittest.skipUnless(torch.cuda.is_available(), "cache fixtures require CUDA")
@@ -1184,6 +1627,34 @@ class TestPeekLpmWithL3Storage(UnifiedRadixCacheStorageFixtures, CustomTestCase)
 
         self.cfg = CacheConfig(page_size=1, kv_size=4096, max_context_len=1024)
 
+    def test_peek_ranks_prefetched_prefix(self):
+        # peek on an L3 file backend: a prefix prefetched from storage is warm
+        # (host hits from the walk) and goes ahead of cold requests.
+        if not _HAS_PEEK_CLUSTER:
+            self.skipTest("peek requires peek-kv>=0.4.0")
+        from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
+        from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+
+        storage_dir = self._make_storage_dir()
+        seq = self._make_seq(1000, 48)
+        self._l3_produce(storage_dir, seq)
+        cons, _, _ = build_fixture(self.cfg, tree_core_backend="python")
+        self._init_hicache(
+            cons, storage_backend="file", storage_dir=storage_dir, prefetch_threshold=1
+        )
+        sp = _policy("peek", cons)
+        self.assertTrue(sp.pending_tree.walkable())
+        self._consume_prefetch(cons, seq, CacheRequestHandle("pf", 0))
+        cold = [
+            _make_req(f"c{i}", self._make_seq(5000 + 100 * i, 60)) for i in range(3)
+        ]
+        warm = [_make_req(f"w{i}", seq + [i]) for i in range(2)]
+        walks = _count_walks(sp)
+        order = [r.rid for r in sp.calc_priority(cold + warm)]
+        self.assertEqual(len(walks), 1, "the pass fell back to lpm")
+        self.assertEqual(set(order[:2]), {"w0", "w1"})
+        self.assertEqual([r.num_matched_prefix_tokens for r in warm], [48, 48])
+
     def test_prefetch_from_storage_equals_lpm(self):
         from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
         from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
@@ -1282,6 +1753,10 @@ class TestPeekLpmTreeCoreSelection(CustomTestCase):
     def test_probing_linker_keeps_default_core(self):
         self.assertIsNone(self._select(linker=True))
         self.assertIsNone(self._select(linker=True, config={"load_mode": "layer_wise"}))
+
+    def test_peek_uses_the_same_rule(self):
+        self.assertEqual(self._select(policy="peek"), "python")
+        self.assertIsNone(self._select(policy="peek", linker=True))
 
     def test_other_policies_and_explicit_backend_keep_default(self):
         self.assertIsNone(self._select(policy="lpm"))

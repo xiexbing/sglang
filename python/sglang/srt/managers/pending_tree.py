@@ -1,4 +1,5 @@
-"""A radix tree of the waiting queue, for ``--schedule-policy peek-lpm``.
+"""A radix tree of the waiting queue, for ``--schedule-policy`` ``peek-lpm``
+and ``peek``.
 
 Requests are inserted when they join the queue and removed when they leave.
 One co-walk of this tree with a native mirror of the KV cache tree (kept in
@@ -9,8 +10,10 @@ Scope: a page_size 1, FULL-attention cache on the Python tree core -- device
 (L1) and a HiCache host tier (L2), which is also where a HiCache storage
 backend's prefetches land -- and requests without a cache namespace; checked in
 ``attach_cache`` (once) and ``walkable`` (each pass). A cache linker that probes
-the store per match (direct L3) makes a pass lpm's. Outside the scope peek-lpm
-is lpm.
+the store per match (direct L3) makes a pass lpm's. Outside the scope both are
+lpm.
+
+``peek`` also reads the tree's shared-prefix clusters (``cluster_order``).
 
 Needs the optional ``peek-kv`` package: ``pip install "sglang[peek]"``.
 
@@ -45,11 +48,20 @@ class PendingQueueTree:
     retraction) without hooking any of them.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, needs_cluster_order: bool = False) -> None:
         if _PendingTree is None:
             raise ImportError(
-                "--schedule-policy peek-lpm requires the 'peek-kv' package; "
+                "--schedule-policy peek-lpm and peek require the "
+                "'peek-kv' package; "
                 'install it with `pip install "sglang[peek]"`.'
+            )
+        # aged_first/aged_lead need peek-kv>=0.4.0: fail at startup, not mid-run.
+        if needs_cluster_order and "aged_lead" not in (
+            _PendingTree.clpm_order.__text_signature__ or ""
+        ):
+            raise ImportError(
+                "--schedule-policy peek requires peek-kv>=0.4.0; "
+                'upgrade it with `pip install -U "sglang[peek]"`.'
             )
         self.tree = _PendingTree()
         self._rid_to_int: Dict[str, int] = {}
@@ -70,7 +82,8 @@ class PendingQueueTree:
         # leave (the scheduler skips an empty queue), an abort shrinks a queued
         # request's prompt in place, and a finished request's rid can be reused
         # by a new request. Req compares by identity. A same-length in-place
-        # prompt rewrite would go undetected; no caller makes one.
+        # prompt rewrite would go undetected, here and by cluster_order's length
+        # check; no caller makes one.
         current = {
             r.rid: (r, len(r.origin_input_ids), len(r.output_ids))
             for r in waiting_queue
@@ -194,7 +207,7 @@ class PendingQueueTree:
         if broken != self._logged_break:
             if broken is not None:
                 logger.warning(
-                    "peek-lpm: cache mirror out of sync (%s); ranking as lpm "
+                    "pending tree: cache mirror out of sync (%s); ranking as lpm "
                     "until the cache is reset",
                     broken,
                 )
@@ -279,6 +292,54 @@ class PendingQueueTree:
             self._walk_memo = (key, hits)
         get, to_int = hits.get, self._rid_to_int
         return [get(to_int[r.rid], 0) for r in waiting_queue]
+
+    def cluster_order(
+        self,
+        waiting_queue: List[Req],
+        resident_hits: List[int],
+        tok_lens: List[int],
+        arrival: List[float],
+        now: float,
+        *,
+        check_threshold: int,
+        deprioritize_threshold: int,
+        fairness_share: float,
+        age_budget_s: float,
+        min_cluster_depth: int,
+        aged_lead: bool = False,
+    ) -> Optional[Tuple[List[int], float]]:
+        """(admission order as queue indices, next pass's lane share), or None if a
+        request's tokens are stale. ``arrival``/``now`` in seconds."""
+        to_int = self._rid_to_int
+        out = self.tree.clpm_order(
+            rids=[to_int[r.rid] for r in waiting_queue],
+            main_hits=resident_hits,
+            tok_lens=tok_lens,
+            arrival=arrival,
+            has_arrival=True,
+            now=now,
+            check_threshold=check_threshold,
+            deprioritize_threshold=deprioritize_threshold,
+            age_alpha=0.0,  # no cache-hit aging
+            big_lane_share=1.0 - fairness_share,  # recomputed by the dynamic lane
+            group_major=True,  # clusters contiguous within the cluster lane
+            dynamic_lane=True,
+            slo_budget_s=age_budget_s,
+            prev_b=fairness_share,
+            min_cluster_depth=min_cluster_depth,
+            # A request waiting past the age budget leads the fairness lane by
+            # arrival, whatever its section, so a cold request cannot wait
+            # behind a stream of newer warm ones indefinitely.
+            aged_first=True,
+            # The policy's fairness credit is due: the oldest aged request goes
+            # first, so the lane's share holds across passes.
+            aged_lead=aged_lead,
+        )
+        if out is None:
+            return None
+        order, _, lane = out
+        # lane[5]: smoothed_b, the next pass's share.
+        return order, (lane[5] if lane is not None else fairness_share)
 
 
 def _namespaced(key: Any) -> bool:

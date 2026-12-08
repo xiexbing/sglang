@@ -113,6 +113,7 @@ class Schedule(msgspec.Struct):
             choices=[
                 "lpm",
                 "peek-lpm",
+                "peek",
                 "random",
                 "fcfs",
                 "dfs-weight",
